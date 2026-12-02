@@ -6,12 +6,17 @@ status every few seconds. That works on our current hosting with no extra
 services; WebSockets would need Django Channels and Redis.
 """
 
+import logging
+
+from django.db import transaction
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.cache import never_cache
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+
+from core.email_service import send_order_confirmation
 
 from .models import FulfillmentSettings, Order
 from .placement import (
@@ -25,6 +30,30 @@ from .serializers import FulfillmentSerializer
 from .tracking_serializers import OrderReceiptSerializer, OrderTrackingSerializer
 
 EMPTY_CART = {"errors": {"cart": "Your cart is empty."}}
+
+logger = logging.getLogger(__name__)
+
+
+def email_order_confirmation(order):
+    """
+    Email the customer their receipt. A mail problem is logged but never
+    fails the order, since the order is already saved and paid for.
+    """
+    email = getattr(order.user, "email", "")
+    if not email:
+        return
+    try:
+        send_order_confirmation(
+            customer_email=email,
+            order_number=order.tracking_code,
+            items=[
+                {"name": i.name, "quantity": i.quantity, "price": i.unit_price}
+                for i in order.items.all()
+            ],
+            total_price=order.total_price,
+        )
+    except Exception:
+        logger.exception("Could not send confirmation email for order %s", order.pk)
 
 
 def _order_with_details(**lookup):
@@ -69,6 +98,7 @@ def place_order_view(request):
         )
 
     order = _order_with_details(pk=order.pk)
+    transaction.on_commit(lambda: email_order_confirmation(order))
     return Response(
         OrderReceiptSerializer(order, context={"request": request}).data,
         status=status.HTTP_201_CREATED,

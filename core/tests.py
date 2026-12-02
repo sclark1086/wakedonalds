@@ -89,3 +89,32 @@ class MenuAvailabilityTests(TestCase):
             response,
             "Out of Stock"
         )
+
+class MenuTranslationTests(TestCase):
+    """Switching language must not mark every item out of stock."""
+
+    def test_spanish_menu_still_finds_products(self):
+        Product.objects.create(name="Classic Burger", price=5.99, stock=10)
+
+        self.client.post(reverse("set_language"), {"language": "es", "next": "/menu/"})
+        response = self.client.get(reverse("menu"))
+
+        self.assertContains(response, "Hamburguesa clásica")
+        # Only the 6 items with no product in the database are sold out.
+        self.assertEqual(response.content.decode().count('class="sold-out"'), 6)
+
+    def test_menu_uses_database_price(self):
+        Product.objects.create(name="Classic Burger", price="7.25", stock=3)
+
+        response = self.client.get(reverse("menu"))
+
+        self.assertContains(response, "$7.25")
+        self.assertNotContains(response, "$5.99")
+
+
+class HomeRedirectTests(TestCase):
+
+    def test_root_redirects_to_menu(self):
+        response = self.client.get("/")
+
+        self.assertRedirects(response, reverse("menu"))

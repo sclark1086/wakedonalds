@@ -3,9 +3,12 @@
 
 from django.contrib import admin
 from django.urls import include, path
+from django.views.generic import RedirectView
 from core.views import health_check, menu_view
 
 urlpatterns = [
+    # Send visitors on the bare domain to the menu instead of a 404.
+    path('', RedirectView.as_view(pattern_name='menu', permanent=False)),
     path('admin/', admin.site.urls),
     path('i18n/', include('django.conf.urls.i18n')),
     path('api/health/', health_check, name='health-check'),

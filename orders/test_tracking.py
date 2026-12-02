@@ -1,6 +1,9 @@
 """Tests for place order (UC1) and real-time order status tracking (3.3)."""
 
 from decimal import Decimal
+from unittest import mock
+
+from django.core import mail
 from django.apps import apps
 
 from django.contrib.auth import get_user_model
@@ -359,3 +362,47 @@ class TrackingTests(OrderTestBase):
         self.assertContains(res, 'id="wd-place-order"')
         self.assertContains(res, reverse("place-order"))
         self.assertContains(res, "orders/place_order.js")
+
+
+class OrderConfirmationEmailOnPlaceTests(OrderTestBase):
+    """Placing an order emails the customer a receipt (Sprint 2 email service)."""
+
+    def test_confirmation_email_sent_when_order_placed(self):
+        self.user.email = "amy@example.com"
+        self.user.save()
+        self.add_to_cart(self.user, self.burger, 2)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.place(contact_phone="9195551234")
+
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(len(mail.outbox), 1)
+        sent = mail.outbox[0]
+        order = Order.objects.get()
+        self.assertEqual(sent.to, ["amy@example.com"])
+        self.assertIn(order.tracking_code, sent.subject)
+        self.assertIn("Classic Burger x2", sent.body)
+
+    def test_no_email_when_customer_has_no_address(self):
+        self.add_to_cart(self.user, self.burger, 1)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.place(contact_phone="9195551234")
+
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_mail_failure_does_not_fail_the_order(self):
+        self.user.email = "amy@example.com"
+        self.user.save()
+        self.add_to_cart(self.user, self.burger, 1)
+
+        with mock.patch(
+            "orders.tracking_views.send_order_confirmation",
+            side_effect=OSError("SMTP down"),
+        ), self.assertLogs("orders.tracking_views", level="ERROR"):
+            with self.captureOnCommitCallbacks(execute=True):
+                res = self.place(contact_phone="9195551234")
+
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(Order.objects.count(), 1)
