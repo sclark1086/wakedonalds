@@ -1,4 +1,5 @@
 from django.utils.translation import gettext as _
+from django.utils.translation import gettext_noop
 from django.db import connection
 from django.shortcuts import render
 from rest_framework.decorators import api_view
@@ -33,80 +34,85 @@ def health_check(request):
 
 def menu_view(request):
     categories = {
-        _("Burgers"): [
+        gettext_noop("Burgers"): [
             {
-                "name": _("Classic Burger"),
+                "name": gettext_noop("Classic Burger"),
                 "price": 5.99,
-                "description": _(
+                "description": gettext_noop(
                     "Beef patty with lettuce, tomato, "
                     "pickles, and house sauce."
                 ),
             },
             {
-                "name": _("Cheeseburger"),
+                "name": gettext_noop("Cheeseburger"),
                 "price": 6.49,
-                "description": _(
+                "description": gettext_noop(
                     "Beef patty with American cheese, "
                     "lettuce, tomato, and pickles."
                 ),
             },
         ],
 
-        _("Sides"): [
+        gettext_noop("Sides"): [
             {
-                "name": _("French Fries"),
+                "name": gettext_noop("French Fries"),
                 "price": 2.49,
-                "description": _("Crispy golden fries."),
+                "description": gettext_noop("Crispy golden fries."),
             },
             {
-                "name": _("Onion Rings"),
+                "name": gettext_noop("Onion Rings"),
                 "price": 3.49,
-                "description": _("Crispy battered onion rings."),
+                "description": gettext_noop("Crispy battered onion rings."),
             },
         ],
 
-        _("Drinks"): [
+        gettext_noop("Drinks"): [
             {
-                "name": _("Soft Drink"),
+                "name": gettext_noop("Soft Drink"),
                 "price": 1.99,
-                "description": _("Choice of fountain drink."),
+                "description": gettext_noop("Choice of fountain drink."),
             },
             {
-                "name": _("Iced Tea"),
+                "name": gettext_noop("Iced Tea"),
                 "price": 1.99,
-                "description": _("Freshly brewed iced tea."),
+                "description": gettext_noop("Freshly brewed iced tea."),
             },
         ],
 
-        _("Desserts"): [
+        gettext_noop("Desserts"): [
             {
-                "name": _("Apple Pie"),
+                "name": gettext_noop("Apple Pie"),
                 "price": 2.99,
-                "description": _("Warm apple pie."),
+                "description": gettext_noop("Warm apple pie."),
             },
         ],
     }
 
     # Get the current products and their stock quantities
-    # from the database.
+    # from the database. Match on the English name (the database
+    # value), then translate only for display, so the menu still
+    # finds its products when a customer switches language.
     products = {
         product.name: product
         for product in Product.objects.all()
     }
 
-    # Add availability information to each menu item.
-    for items in categories.values():
+    translated = {}
+    for category, items in categories.items():
+        translated_items = []
         for item in items:
             product = products.get(item["name"])
-
-            if product:
-                item["product_id"] = product.id
-                item["stock"] = product.stock
-                item["available"] = product.stock > 0
-            else:
-                item["product_id"] = None
-                item["stock"] = 0
-                item["available"] = False
+            translated_items.append({
+                "name": _(item["name"]),
+                "description": _(item["description"]),
+                # The database price wins so admin price changes show up.
+                "price": product.price if product else item["price"],
+                "product_id": product.id if product else None,
+                "stock": product.stock if product else 0,
+                "available": bool(product) and product.stock > 0,
+            })
+        translated[_(category)] = translated_items
+    categories = translated
 
     return render(
         request,

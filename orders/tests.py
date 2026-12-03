@@ -7,16 +7,23 @@ from django.test import TestCase
 from django.urls import reverse
 from rest_framework.test import APIClient
 
+from accounts.models import RewardAccount
+from orders.models import FulfillmentSettings
+from orders.services import calculate_totals
 from .models import DeliveryZone, FulfillmentSettings, Order
 from .serializers import FulfillmentSerializer
 from .services import calculate_totals
+from django.urls import reverse
+from rest_framework.test import APIClient
+from cart.models import Cart, CartItem
+from products.models import Product
+GOOD_ADDRESS = {"street": "1 Main St","city": "Springfield","state": "nc","zip": "12345",}
+from decimal import Decimal
+from django.test import TestCase
+from django.utils import timezone
+from orders.models import Order
+from orders.reward_reports import monthly_reward_redemption_report
 
-GOOD_ADDRESS = {
-    "street": "1 Main St",
-    "city": "Springfield",
-    "state": "nc",
-    "zip": "12345",
-}
 
 
 class TotalsTests(TestCase):
@@ -688,3 +695,238 @@ class OrderHistoryApiTests(TestCase):
             "created_at",
             order,
         )
+
+class RedemptionCheckoutTests(TestCase):
+
+    def setUp(self):
+        self.store = FulfillmentSettings.load()
+
+    def test_discount_reduces_order_total(self):
+        totals = calculate_totals(
+            Decimal("25.00"),
+            "pickup",
+            self.store,
+            redemption_discount=Decimal("5.00"),
+        )
+
+        self.assertEqual(
+            totals["subtotal"],
+            Decimal("25.00")
+        )
+        self.assertEqual(
+            totals["tax"],
+            Decimal("1.45")
+        )
+        self.assertEqual(
+            totals["total_price"],
+            Decimal("21.45")
+        )
+
+    def test_discount_cannot_exceed_subtotal(self):
+        with self.assertRaises(ValueError):
+            calculate_totals(
+                Decimal("10.00"),
+                "pickup",
+                self.store,
+                redemption_discount=Decimal("15.00"),
+            )
+
+    def test_checkout_without_redemption(self):
+        totals = calculate_totals(
+            Decimal("10.00"),
+            "pickup",
+            self.store,
+        )
+
+        self.assertEqual(
+            totals["total_price"],
+            Decimal("10.73")
+        )
+
+class RedemptionApiTests(TestCase):
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            username="redemptionapi",
+            password="TestPassword123!"
+        )
+
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+        self.reward = RewardAccount.objects.create(
+            user=self.user,
+            points_balance=800,
+        )
+
+        self.product = Product.objects.create(
+            name="Burger",
+            price=Decimal("25.00"),
+            stock=10,
+        )
+
+        self.cart = Cart.objects.create(user=self.user)
+
+        CartItem.objects.create(
+            cart=self.cart,
+            product=self.product,
+            quantity=1,
+        )
+
+        self.url = reverse("order-place")
+
+    def test_api_redeems_points(self):
+        response = self.client.post(
+            self.url,
+            {
+                "fulfillment_type": "pickup",
+                "points_to_redeem": 500,
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            201,
+            response.data,
+        )
+
+        self.reward.refresh_from_db()
+
+        self.assertEqual(
+            self.reward.points_balance,
+            300
+        )
+
+        self.assertEqual(
+            response.data["points_redeemed"],
+            500
+        )
+
+        self.assertEqual(
+            Decimal(str(response.data["redemption_discount"])),
+            Decimal("5.00"),
+        )
+
+        self.assertEqual(
+            Decimal(str(response.data["total_price"])),
+            Decimal("21.45"),
+        )
+
+    def test_api_rejects_insufficient_points(self):
+        response = self.client.post(
+            self.url,
+            {
+                "fulfillment_type": "pickup",
+                "points_to_redeem": 1000,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        self.reward.refresh_from_db()
+
+        self.assertEqual(
+            self.reward.points_balance,
+            800
+        )
+
+        self.assertFalse(
+            Order.objects.filter(user=self.user).exists()
+        )
+
+class MonthlyRewardReportTests(TestCase):
+
+    def create_order(self, points, discount):
+        return Order.objects.create(
+            fulfillment_type=Order.FulfillmentType.PICKUP,
+            status=Order.Status.RECEIVED,
+            subtotal=Decimal("25.00"),
+            tax=Decimal("1.81"),
+            total_price=Decimal("26.81"),
+            points_redeemed=points,
+            redemption_discount=Decimal(discount),
+        )
+
+    def test_monthly_reward_report(self):
+        """Check monthly redemption totals."""
+
+        self.create_order(100, "1.00")
+        self.create_order(200, "2.00")
+        self.create_order(300, "3.00")
+
+        today = timezone.localdate()
+
+        report = monthly_reward_redemption_report(
+            today.year,
+            today.month,
+        )
+
+        self.assertEqual(
+            report["total_points_redeemed"], 600
+        )
+
+        self.assertEqual(
+            report["total_money_saved"],
+            Decimal("6.00"),
+        )
+
+        self.assertEqual(
+            report["orders_with_redemptions"], 3
+        )
+
+    def test_no_redemptions(self):
+        """Check report when no points were redeemed."""
+
+        today = timezone.localdate()
+
+        report = monthly_reward_redemption_report(
+            today.year,
+            today.month,
+        )
+
+        self.assertEqual(
+            report["total_points_redeemed"], 0
+        )
+
+        self.assertEqual(
+            report["total_money_saved"],
+            Decimal("0.00"),
+        )
+
+        self.assertEqual(
+            report["orders_with_redemptions"], 0
+        )
+
+    def test_orders_without_redemptions(self):
+        """Orders without redeemed points should not count."""
+
+        self.create_order(0, "0.00")
+        self.create_order(100, "1.00")
+
+        today = timezone.localdate()
+
+        report = monthly_reward_redemption_report(
+            today.year,
+            today.month,
+        )
+
+        self.assertEqual(
+            report["total_points_redeemed"], 100
+        )
+
+        self.assertEqual(
+            report["total_money_saved"],
+            Decimal("1.00"),
+        )
+
+        self.assertEqual(
+            report["orders_with_redemptions"], 1
+        )
+
+    def test_invalid_month(self):
+        """Reject invalid month values."""
+
+        with self.assertRaises(ValueError):
+            monthly_reward_redemption_report(2026, 13)
