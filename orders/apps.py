@@ -7,3 +7,4 @@ class OrdersConfig(AppConfig):
 
     def ready(self):
         from . import rewards_receivers
+        from . import sms_receivers

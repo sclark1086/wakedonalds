@@ -1,8 +1,16 @@
+import logging
+import re
+
+from django.db import transaction
 from django.shortcuts import get_object_or_404, render
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
+from twilio.http.http_client import TwilioHttpClient
+from twilio.rest import Client
+from decouple import config
+
 from .models import FulfillmentSettings, Order
 from .serializers import (OrderHistorySerializer,OrderStatusSerializer,QuoteRequestSerializer,)
 from .services import calculate_totals
@@ -18,7 +26,56 @@ from .serializers import FulfillmentSerializer
 from cart.models import CartItem
 from accounts.models import RewardAccount
 from django.urls import reverse
-from rest_framework.test import APIClient
+
+logger = logging.getLogger(__name__)
+
+
+def send_ready_sms(order):
+    """Send an SMS only for pickup orders with ready status."""
+    if (
+        order.fulfillment_type != Order.FulfillmentType.PICKUP
+        or order.status != Order.Status.READY_FOR_PICKUP
+    ):
+        return "not_applicable"
+
+    if not config("SMS_ENABLED", default=False, cast=bool):
+        return "disabled"
+
+    phone = order.contact_phone.strip()
+    if not re.fullmatch(r"[2-9][0-9]{9}", phone):
+        return "invalid_phone"
+
+    account_sid = config("TWILIO_ACCOUNT_SID", default="")
+    auth_token = config("TWILIO_AUTH_TOKEN", default="")
+    from_number = config("TWILIO_FROM_NUMBER", default="")
+
+    if not all([account_sid, auth_token, from_number]):
+        return "not_configured"
+
+    try:
+        client = Client(
+            account_sid,
+            auth_token,
+            http_client=TwilioHttpClient(timeout=10),
+        )
+
+        client.messages.create(
+            body=(
+                f"Wakedonalds: your order {order.tracking_code} is ready "
+                "for pickup. See you soon!"
+            ),
+            from_=from_number,
+            to=f"+1{phone}",
+        )
+        return "submitted"
+
+    except Exception:
+        logger.exception(
+            "SMS submission failed for order %s.", order.pk
+        )
+        return "failed"
+
+
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def fulfillment_options(request):
@@ -118,9 +175,20 @@ def update_order_status(request, order_id):
             },
             status=status.HTTP_409_CONFLICT,
         )
+    with transaction.atomic():
+        order = get_object_or_404(
+            Order.objects.select_for_update(),
+            pk=order_id,
+        )
 
-    order.status = new_status
-    order.save(update_fields=["status", "updated_at"])
+        if not order.status_matches_type() or not order.can_transition_to(new_status):
+            return Response(
+                {"errors": {"status": "Order changed or invalid status. Refresh and try again."}},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        order.status = new_status
+        order.save()
 
     return Response({
         "id": order.pk,
